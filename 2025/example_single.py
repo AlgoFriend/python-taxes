@@ -7,6 +7,12 @@
 from f1040 import F1040
 from ca540 import CA540
 from form import FilingStatus
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import os
+import ast
+
 
 inputs = {
     'status': FilingStatus.SINGLE,
@@ -33,7 +39,7 @@ inputs = {
 
     # Extra items for schedule A
     'F1040sa' : {
-                 '11' : 500, # charitable contributions
+                '11' : 500, # charitable contributions
                 },
 }
 
