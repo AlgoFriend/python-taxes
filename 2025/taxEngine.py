@@ -6,6 +6,7 @@ import re
 import numpy as np
 import pytesseract
 import ast
+import copy
 from pathlib import Path
 from pdf2image import convert_from_path
 try:
@@ -28,9 +29,7 @@ except ImportError as e:
 #       "Darwin": "brew install tesseract poppler", # macOS
 #       "Windows": "echo 'Download Tesseract: https://github.com and Poppler: https://github.com'"
 #   }
-#
 #   cmd = commands.get(os_type)
-#
 #   if os_type == "Windows":
 #       print(f"[MANUAL INTERVENTION REQUIRED]: {cmd}")
 #   elif cmd:
@@ -121,7 +120,8 @@ class TaxMission:
                         elif isinstance(node, ast.Call) and getattr(node.func, 'attr', '') == 'spouseSum':
                             if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
                                 keys.add(node.args[1].value)
-            except: continue
+            except Exception as e:
+                print(f"[CRITICAL] error: unable to decipher schema {path.name} gave {e}")
         return sorted([str(k) for k in keys])
 
     def _infer_field_types(self):
@@ -138,64 +138,79 @@ class TaxMission:
                         elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Subscript):
                             if getattr(node.slice.value, 'id', '') == 'inputs':
                                 types[node.slice.slice.value] = 'enum'
-            except: continue
+            except Exception as e:
+                print(f"[CRITICAL] error: unable to decipher variable type {path.name} gave {e}")
         return types
 
     def add_field(self, key, value, source="Sensor"):
         if key in self.payload:
             self.payload[key] = value
-            print(f"📡 [DATA] {key} -> {value} ({source})")
+            print(f"[DATA] {key} -> {value} ({source})")
 
     def _sanitize(self):
         data = self.payload.copy()        
-        for k, v in data.items():
-            if v is None or v == "":
-                data[k] = 0.0
-            if isinstance(v, str):
-                clean_v = re.sub(r'[^-0-9.]', '', v)
-                try:
-                    data[k] = float(clean_v)
-                except:
-                    data[k] = 0.0
-        try:
-            status_input = str(data.get('status', '1'))
-            if '1' in status_input or 'joint' in status_input.lower():
-                data['status'] = FilingStatus.JOINT
-            elif '2' in status_input or 'seperated' in status_input.lower():
-                data['status'] = FilingStatus.SEPARATE
-            elif '3' in status_input or 'head' in status_input.lower():
-                data['status'] = FilingStatus.HEAD
-            elif '4' in status_input or 'widow' in status_input.lower():
-                data['status'] = FilingStatus.WIDOW
+        status_input = str(data.get('status', '0'))
+        is_joint = status_input == '1' or 'joint' in status_input.lower()
+        data['status'] = FilingStatus.JOINT if is_joint else FilingStatus.SINGLE
+        joint_keys = ['wages', 'wages_ss', 'business_income', 'business_expenses', 
+                    'ss_withheld', 'wages_medicare', 'medicare_withheld']
+        for k in self.required_keys:
+            val = data.get(k)
+
+            if val is None:
+                items = []
+            elif isinstance(val, list):
+                items = val
             else:
-                data['status'] = FilingStatus.SINGLE
-        except:
-            data['status'] = FilingStatus.SINGLE
-        charity = data.get('charitable_contributions', 0.0)
-        data['F1040sa'] = {'11': float(charity or 0.0)}        
-        data['estimated_payments'] = [0.0, 0.0, 0.0, 0.0]        
-        for k in data:
-            if k not in ['status', 'F1040sa', 'estimated_payments', 'F1040sa_items']:
+                items = [val]
+                
+            clean_items = []
+            for i in items:
                 try:
-                    data[k] = float(data[k])
-                except:
-                    pass
-                    
+                    c_val = re.sub(r'[^-0-9.]', '', str(i)) if isinstance(i, str) else i
+                    clean_items.append(float(c_val or 0.0))
+                except Exception as e:
+                    print(f"[FAILURE] error: unable to populate {i} gave {e}")
+            if is_joint and k in joint_keys:
+                while len(clean_items) < 2:
+                    clean_items.append(0.0)
+                data[k] = clean_items[:2]
+            else:
+                data[k] = sum(clean_items) if clean_items else 0.0
+        charity = data.get('charitable_contributions', 0.0)
+        if isinstance(charity, list): charity = sum(charity)
+        data['F1040sa'] = {'11': float(charity)}
+        data['estimated_payments'] = [0.0, 0.0, 0.0, 0.0]
+        if '1' in status_input or 'joint' in status_input.lower():
+            data['status'] = FilingStatus.JOINT
+        elif '2' in status_input or 'separate' in status_input.lower():
+            data['status'] = FilingStatus.SEPARATE
+            restricted_triggers = ['qualifying_children', 'child_care_expenses', 'dependent_care_persons']
+            for key in restricted_triggers:
+                data.pop(key, None)
+                print(f"[PRUNING] Key '{key}' adhering to F2441 restriction.")
+        elif '3' in status_input or 'head' in status_input.lower():
+            data['status'] = FilingStatus.HEAD
+        elif '4' in status_input or 'widow' in status_input.lower():
+            data['status'] = FilingStatus.WIDOW
+        else:
+            data['status'] = FilingStatus.SINGLE
         return data
 
     #the push to legacy
     def ignite(self):
-        clean_data = self._sanitize()
+        clean_data = self._sanitize() 
         try:
             print("🚀 Launching Engine...")
             f = F1040(clean_data)
-            ca = CA540(clean_data, f)
+            ca = CA540(clean_data, f)            
             return f, ca
         except Exception as e:
+            import traceback
+            traceback.print_exc() 
             print(f"💥 ENGINE BUST: {e}")
             return None
 
-#grabs all available border boxes after some image manipulation grayscale -> threshold dilation tends to increase noise
 def putTheMoneyInTheBox(image):
     pad = 20
     image_padded = cv2.copyMakeBorder(image, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0,0,0))
@@ -219,7 +234,6 @@ def contextual_harvest(padded_image, sorted_rects):
     img_h, img_w = gray.shape
     captured_data = {}
     norm_anchors = {k.lower(): v for k, v in DATA_ANCHORS.items()}
-    
     for i, (x, y, w, h) in enumerate(sorted_rects):
         y1, y2, x1, x2 = max(0, y-5), min(img_h, y+h+5), max(0, x-5), min(img_w, x+w+5)
         roi = gray[y1:y2, x1:x2]
@@ -230,7 +244,7 @@ def contextual_harvest(padded_image, sorted_rects):
         if raw_text:
             for anchor, engine_key in norm_anchors.items():
                 if anchor in raw_text:                    
-                    matches = re.findall(r"[\d,.]+", raw_text)
+                    matches = re.findall(r"(?:\d[\d,.]*)", raw_text)
                     valid_values = []
                     for m in matches:
                         clean_val = m.replace(',', '').rstrip('.')
@@ -239,8 +253,8 @@ def contextual_harvest(padded_image, sorted_rects):
                             if val < 20 and "." not in m:
                                 continue
                             valid_values.append(val)
-                        except: continue
-
+                        except Exception as e:
+                            print(f"[Failure] error: Failed to populate {m} gave {e}")
                     if valid_values:
                         highest = max(valid_values)
                         captured_data[engine_key] = highest
@@ -258,6 +272,7 @@ def ingest_payload(file_path):
 #UI interface
 class AlgoFriendUI:
     def __init__(self, root):
+        self.history =[]
         self.root = root
         self.mission = TaxMission(BASE_URL)
         self.root.title("🚀 AlgoFriend | Mission Control")
@@ -290,9 +305,11 @@ class AlgoFriendUI:
         self.btn_frame = tk.Frame(root, bg="#1e1e1e")
         self.btn_frame.pack(pady=20)        
         tk.Button(self.btn_frame, text="📁 SELECT DOCUMENT", command=self.select_file, 
-                  width=25, bg="#333", fg="white", font=("Courier", 10)).pack(pady=5)        
+                  width=25, bg="#333", fg="black", font=("Courier", 10)).pack(pady=5)        
         tk.Button(self.btn_frame, text="🏁 IGNITE ENGINE", command=self.launch_engine, 
-                  width=25, bg="#005500", fg="white", font=("Courier", 12, "bold")).pack(pady=15)
+                  width=25, bg="#005500", fg="black", font=("Courier", 12, "bold")).pack(pady=15)
+        tk.Button(self.btn_frame, text="⏪ UNDO LAST SCAN", command=self.revert_last_action, 
+                width=25, bg="#444", fg="black", font=("Courier", 10)).pack(pady=5)
 
     def select_file(self):
         file_path = filedialog.askopenfilename(filetypes=[("Tax Forms", "*.png *.jpg *.pdf")])
@@ -301,25 +318,52 @@ class AlgoFriendUI:
             self.root.update()
             raw_img = ingest_payload(file_path)
             if raw_img is not None:
+                self.history.append(copy.deepcopy(self.mission.payload))
                 rects, padded = putTheMoneyInTheBox(raw_img)
                 vision_data = contextual_harvest(padded, rects)
+                
                 for key, val in vision_data.items():
-                    if key in self.entries:
-                        if key == 'status': 
-                            continue
-                        try:
-                            current_val = float(self.entries[key].get() or 0.0)
-                        except ValueError:
-                            current_val = 0.0
+                    if key in self.entries and key != 'status':
+                        if not isinstance(self.mission.payload[key], list):
+                            self.mission.payload[key] = []                        
+                        self.mission.payload[key].append(float(val))                        
+                        display_total = sum(self.mission.payload[key])
                         self.entries[key].delete(0, tk.END)
-                        self.entries[key].insert(0, str(current_val + float(val)))
+                        self.entries[key].insert(0, str(display_total))
                         self.entries[key].config(bg="#003300")
                 self.status_label.config(text="DATA VERIFIED", fg="#00ff00")
+    
+    def revert_last_action(self):
+        if not self.history:
+            messagebox.showwarning("Undo Failed", "No previous telemetry state recorded.")
+            return
+        previous_payload = self.history.pop()
+        self.mission.payload = previous_payload
+        for key, val in self.mission.payload.items():
+            if key in self.entries and key != 'status':
+                display_val = sum(val) if isinstance(val, list) else (val or 0.0)
+                self.entries[key].delete(0, tk.END)
+                self.entries[key].insert(0, str(display_val))
+                if display_val == 0.0:
+                    self.entries[key].config(bg="#000")
+        self.status_label.config(text="TELEMETRY REVERTED", fg="#ffcc00")
 
     def launch_engine(self):
         for key, widget in self.entries.items():
-            val = self.status_options.get(widget.get(), "0") if key == 'status' else widget.get()
-            self.mission.add_field(key, val, source="Worksheet")
+            if key == 'status':
+                val = self.status_options.get(widget.get(), "0")
+                self.mission.add_field(key, val, source="Worksheet")
+            else:
+                raw_val = widget.get()                
+                if ',' in raw_val:
+                    try:
+                        manual_list = [float(x.strip()) for x in raw_val.split(',') if x.strip()]
+                        self.mission.payload[key] = manual_list
+                        print(f"[MANUAL_OVERRIDE] {key} -> {manual_list} (Comma List)")
+                    except Exception as e:
+                        print(f"[UI_INPUT_ERROR] Failed to parse list for {key}: {e}")                
+                if not isinstance(self.mission.payload.get(key), list):
+                    self.mission.add_field(key, raw_val, source="Worksheet")
         results = self.mission.ignite()
         if results:
             fed, state = results
@@ -331,8 +375,8 @@ def verify_ground_stack():
     tess = shutil.which("tesseract")
     pdf = shutil.which("pdftoppm")
     if not tess or not pdf:
-        print("⚠️ [SENSORS OFFLINE] Tesseract or Poppler not found in $PATH.")
-        print("💡 [INTEL] See 'ENVIRONMENT BOOTSTRAP' section in source to auto-repair.")
+        print("[SENSORS OFFLINE] Tesseract or Poppler not found in $PATH.")
+        print("[INTEL] See 'ENVIRONMENT BOOTSTRAP' section in source to auto-repair.")
         return False
     return True
 

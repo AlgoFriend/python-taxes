@@ -44,7 +44,7 @@ class F1040(Form):
 
     def __init__(f, inputs={}):
         super(F1040, f).__init__(inputs)
-
+        f2441 = None
         f.must_file = True
         f.addForm(f)
         if inputs['status'] == FilingStatus.JOINT:
@@ -60,13 +60,13 @@ class F1040(Form):
         else:
             sse = F1040sse(inputs)
             f.addForm(sse)
-
-        f2441 = F2441(inputs, sse)
-        f.addForm(f2441)
+        if inputs.get('qualifying_children') or inputs.get('') or inputs.get(''):
+            f2441 = F2441(inputs, sse)
+            f.addForm(f2441) 
 
         f.comment['1a'] = 'Wages'
         f['1a'] = f.spouseSum(inputs, 'wages')
-        f['1e'] = f2441.get('26')
+        f['1e'] = f2441.get('26') if f2441 else 0.0
         f['1z'] = f.rowsum(['1[a-h]'])
         f.comment['2a'] = 'Tax-exempt Interest'
         f['2a'] = inputs.get('tax_exempt_interest')
@@ -241,7 +241,7 @@ class F1040(Form):
         f.addForm(f8812)
 
         f.comment['s3_2'] = 'Credit for child care expenses'
-        f['s3_2'] = f2441.part2(f)
+        f['s3_2'] = f2441.part2(f) if f2441 else 0.0
 
         f8801 = F8801(inputs, f, f6251)
         f['s3_6b'] = f8801.get('25')

@@ -23,12 +23,12 @@ class F6251(Form):
 
         f['4'] = f.rowsum(['1b', '2[a-z]', '3'])
         if inputs['status'] == FilingStatus.SEPARATE:
-            UPPER = 8 * EXEMPTIONS[inputs['status']] + \
-                        EXEMPT_LIMITS[inputs['status']]
-            LOWER = 4 * EXEMPTIONS[inputs['status']] + \
-                        EXEMPT_LIMITS[inputs['status']]
+            UPPER = 8 * f.EXEMPTIONS[inputs['status']] + \
+                        f.EXEMPT_LIMITS[inputs['status']]
+            LOWER = 4 * f.EXEMPTIONS[inputs['status']] + \
+                        f.EXEMPT_LIMITS[inputs['status']]
             if f['4'] >= UPPER:
-                f['4'] += EXEMPTIONS[inputs['status']]
+                f['4'] += f.EXEMPTIONS[inputs['status']]
             elif f['4'] > LOWER:
                 f['4'] += (f['4'] - LOWER) * .25
         f['5'] = f.exemption(inputs)
